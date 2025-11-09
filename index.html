@@ -1,0 +1,517 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Wheelie Bike - Phaser Game</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            background: #1a1a2e;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            font-family: 'Arial', sans-serif;
+            overflow: hidden;
+        }
+        #game-container {
+            max-width: 100vw;
+            max-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+    </style>
+</head>
+<body>
+    <div id="game-container"></div>
+
+    <script src="https://cdn.jsdelivr.net/npm/phaser@3.80.0/dist/phaser.min.js"></script>
+    <script>
+        // ========================================
+        // CONFIGURATION & CONSTANTS
+        // ========================================
+        const DEBUG = false; // Toggle Matter.js debug rendering
+        const GAME_WIDTH = 540;
+        const GAME_HEIGHT = 960;
+        const WORLD_WIDTH = 4000;
+
+        // Physics tuning
+        const GRAVITY = 1.2;
+        const TOP_SPEED = 12;
+        const LEAN_TORQUE = 0.015;
+        const BRAKE_DAMP = 0.85;
+        const THROTTLE_POWER = 0.25;
+
+        // Bike properties
+        const CHASSIS_WIDTH = 110;
+        const CHASSIS_HEIGHT = 40;
+        const CHASSIS_MASS = 2.2;
+        const CHASSIS_ANGULAR_DAMP = 0.6;
+        const WHEEL_RADIUS = 32;
+        const WHEEL_MASS = 0.6;
+        const WHEEL_FRICTION = 0.9;
+        const SUSPENSION_LENGTH = 36;
+        const SUSPENSION_STIFFNESS = 0.6;
+        const SUSPENSION_DAMPING = 0.2;
+        const AXLE_OFFSET = 55;
+        const MAX_ANGULAR_VEL = 3;
+
+        // Camera
+        const CAMERA_LERP = 0.08;
+        const LOOK_AHEAD_MULT = 15;
+
+        // ========================================
+        // PHASER CONFIGURATION
+        // ========================================
+        const config = {
+            type: Phaser.AUTO,
+            width: GAME_WIDTH,
+            height: GAME_HEIGHT,
+            parent: 'game-container',
+            backgroundColor: '#87CEEB',
+            scale: {
+                mode: Phaser.Scale.FIT,
+                autoCenter: Phaser.Scale.CENTER_BOTH
+            },
+            physics: {
+                default: 'matter',
+                matter: {
+                    gravity: { y: GRAVITY },
+                    debug: DEBUG,
+                    debugBodyColor: 0xff00ff
+                }
+            },
+            scene: {
+                preload: preload,
+                create: create,
+                update: update
+            }
+        };
+
+        const game = new Phaser.Game(config);
+
+        // ========================================
+        // GLOBAL GAME STATE
+        // ========================================
+        let bike = {
+            chassis: null,
+            frontWheel: null,
+            rearWheel: null,
+            frontConstraint: null,
+            rearConstraint: null,
+            spawnX: 300,
+            spawnY: 580
+        };
+
+        let controls = {
+            throttle: 0,  // -1 to 1
+            brake: false,
+            lean: 0       // -1 to 1
+        };
+
+        let camera, cursors, keys;
+        let parallaxLayers = [];
+        let roadSprite, roadBody;
+        let touchControls = {
+            active: false,
+            startX: 0,
+            currentX: 0,
+            zone: null
+        };
+        let mobileHint;
+
+        // ========================================
+        // PRELOAD - Draw runtime textures
+        // ========================================
+        function preload() {
+            const graphics = this.make.graphics({ x: 0, y: 0, add: false });
+
+            // Chassis texture (rounded orange rectangle)
+            graphics.clear();
+            graphics.fillStyle(0xff6600, 1);
+            graphics.fillRoundedRect(0, 0, CHASSIS_WIDTH, CHASSIS_HEIGHT, 8);
+            graphics.lineStyle(3, 0xcc5500, 1);
+            graphics.strokeRoundedRect(0, 0, CHASSIS_WIDTH, CHASSIS_HEIGHT, 8);
+            graphics.generateTexture('chassis', CHASSIS_WIDTH, CHASSIS_HEIGHT);
+
+            // Wheel texture (dark circle with rim)
+            graphics.clear();
+            graphics.fillStyle(0x222222, 1);
+            graphics.fillCircle(WHEEL_RADIUS, WHEEL_RADIUS, WHEEL_RADIUS);
+            graphics.lineStyle(4, 0x444444, 1);
+            graphics.strokeCircle(WHEEL_RADIUS, WHEEL_RADIUS, WHEEL_RADIUS - 2);
+            graphics.lineStyle(2, 0x666666, 1);
+            graphics.strokeCircle(WHEEL_RADIUS, WHEEL_RADIUS, WHEEL_RADIUS / 2);
+            graphics.generateTexture('wheel', WHEEL_RADIUS * 2, WHEEL_RADIUS * 2);
+
+            // Road texture (dark gray with dashed center line)
+            const roadHeight = 100;
+            const roadWidth = 400;
+            graphics.clear();
+            graphics.fillStyle(0x333333, 1);
+            graphics.fillRect(0, 0, roadWidth, roadHeight);
+
+            // Dashed center line
+            graphics.lineStyle(3, 0xffffff, 1);
+            for (let x = 0; x < roadWidth; x += 40) {
+                graphics.lineBetween(x, roadHeight / 2, x + 20, roadHeight / 2);
+            }
+            graphics.generateTexture('road', roadWidth, roadHeight);
+
+            graphics.destroy();
+        }
+
+        // ========================================
+        // CREATE - Setup world, bike, inputs
+        // ========================================
+        function create() {
+            const scene = this;
+
+            // World bounds
+            this.matter.world.setBounds(0, 0, WORLD_WIDTH, GAME_HEIGHT, 32, true, true, false, true);
+
+            // Parallax background layers
+            createParallaxLayers(scene);
+
+            // Road visual (tileSprite)
+            roadSprite = scene.add.tileSprite(
+                WORLD_WIDTH / 2,
+                GAME_HEIGHT - 50,
+                WORLD_WIDTH * 2,
+                100,
+                'road'
+            ).setDepth(5);
+
+            // Road physics body (static platform)
+            roadBody = this.matter.add.rectangle(
+                WORLD_WIDTH / 2,
+                GAME_HEIGHT - 50,
+                WORLD_WIDTH,
+                20,
+                {
+                    isStatic: true,
+                    friction: WHEEL_FRICTION,
+                    label: 'road'
+                }
+            );
+
+            // Create the bike
+            createBike(scene);
+
+            // Camera setup
+            camera = scene.cameras.main;
+            camera.setBounds(0, 0, WORLD_WIDTH, GAME_HEIGHT);
+            camera.startFollow(bike.chassis, false, CAMERA_LERP, CAMERA_LERP);
+
+            // Keyboard controls
+            cursors = scene.input.keyboard.createCursorKeys();
+            keys = {
+                w: scene.input.keyboard.addKey('W'),
+                s: scene.input.keyboard.addKey('S'),
+                a: scene.input.keyboard.addKey('A'),
+                d: scene.input.keyboard.addKey('D'),
+                space: scene.input.keyboard.addKey('SPACE'),
+                r: scene.input.keyboard.addKey('R')
+            };
+
+            // Touch controls
+            setupTouchControls(scene);
+
+            // UI text
+            const uiText = scene.add.text(10, 10,
+                'WASD/Arrows: Move & Lean | Space: Brake | R: Reset',
+                { fontSize: '14px', fill: '#fff', backgroundColor: '#00000088', padding: { x: 8, y: 4 } }
+            ).setScrollFactor(0).setDepth(100);
+
+            // Mobile hint
+            mobileHint = scene.add.text(GAME_WIDTH / 2, GAME_HEIGHT - 100,
+                'RIGHT: Throttle | LEFT: Brake\nSwipe to lean',
+                { fontSize: '16px', fill: '#fff', backgroundColor: '#00000088',
+                  padding: { x: 12, y: 8 }, align: 'center' }
+            ).setOrigin(0.5).setScrollFactor(0).setDepth(100).setAlpha(0.8);
+        }
+
+        // ========================================
+        // UPDATE - Physics, controls, camera
+        // ========================================
+        function update(time, delta) {
+            if (!bike.chassis) return;
+
+            // Process inputs
+            processInputs();
+
+            // Apply physics
+            applyBikePhysics();
+
+            // Clamp chassis angular velocity
+            if (Math.abs(bike.chassis.body.angularVelocity) > MAX_ANGULAR_VEL) {
+                this.matter.body.setAngularVelocity(
+                    bike.chassis.body,
+                    Math.sign(bike.chassis.body.angularVelocity) * MAX_ANGULAR_VEL
+                );
+            }
+
+            // Camera look-ahead
+            const lookAheadX = bike.chassis.body.velocity.x * LOOK_AHEAD_MULT;
+            camera.setFollowOffset(lookAheadX, 0);
+
+            // Update parallax
+            updateParallax();
+
+            // Keep road centered on camera
+            roadSprite.setTilePosition(camera.scrollX * 0.5, 0);
+            roadSprite.x = camera.scrollX + GAME_WIDTH / 2;
+        }
+
+        // ========================================
+        // HELPERS - Bike creation
+        // ========================================
+        function createBike(scene) {
+            const x = bike.spawnX;
+            const y = bike.spawnY;
+
+            // Chassis
+            bike.chassis = scene.matter.add.image(x, y, 'chassis', null, {
+                mass: CHASSIS_MASS,
+                friction: 0.01,
+                frictionAir: 0.02,
+                angularDamping: CHASSIS_ANGULAR_DAMP,
+                label: 'chassis'
+            });
+            bike.chassis.setDepth(10);
+
+            // Front wheel
+            bike.frontWheel = scene.matter.add.image(
+                x - AXLE_OFFSET, y + SUSPENSION_LENGTH, 'wheel', null, {
+                    mass: WHEEL_MASS,
+                    friction: WHEEL_FRICTION,
+                    frictionAir: 0.01,
+                    restitution: 0,
+                    label: 'frontWheel',
+                    shape: { type: 'circle', radius: WHEEL_RADIUS }
+                }
+            );
+            bike.frontWheel.setDepth(9);
+
+            // Rear wheel
+            bike.rearWheel = scene.matter.add.image(
+                x + AXLE_OFFSET, y + SUSPENSION_LENGTH, 'wheel', null, {
+                    mass: WHEEL_MASS,
+                    friction: WHEEL_FRICTION,
+                    frictionAir: 0.01,
+                    restitution: 0,
+                    label: 'rearWheel',
+                    shape: { type: 'circle', radius: WHEEL_RADIUS }
+                }
+            );
+            bike.rearWheel.setDepth(9);
+
+            // Suspension constraints
+            bike.frontConstraint = scene.matter.add.constraint(
+                bike.chassis.body,
+                bike.frontWheel.body,
+                SUSPENSION_LENGTH,
+                SUSPENSION_STIFFNESS,
+                {
+                    pointA: { x: -AXLE_OFFSET, y: 0 },
+                    damping: SUSPENSION_DAMPING
+                }
+            );
+
+            bike.rearConstraint = scene.matter.add.constraint(
+                bike.chassis.body,
+                bike.rearWheel.body,
+                SUSPENSION_LENGTH,
+                SUSPENSION_STIFFNESS,
+                {
+                    pointA: { x: AXLE_OFFSET, y: 0 },
+                    damping: SUSPENSION_DAMPING
+                }
+            );
+        }
+
+        function createParallaxLayers(scene) {
+            const layerConfigs = [
+                { color: 0x6495ED, alpha: 0.3, speed: 0.05 },  // Far (cornflower blue)
+                { color: 0x7EC8E3, alpha: 0.4, speed: 0.15 },  // Mid (light blue)
+                { color: 0x98D8C8, alpha: 0.5, speed: 0.3 }    // Near (mint)
+            ];
+
+            const graphics = scene.make.graphics({ x: 0, y: 0, add: false });
+
+            layerConfigs.forEach((config, i) => {
+                const layerHeight = 200;
+                const layerY = i * 180;
+
+                graphics.clear();
+                graphics.fillGradientStyle(config.color, config.color, 0xffffff, 0xffffff, config.alpha, config.alpha, 0.1, 0.1);
+                graphics.fillRect(0, 0, WORLD_WIDTH * 3, layerHeight);
+                graphics.generateTexture(`parallax${i}`, WORLD_WIDTH * 3, layerHeight);
+
+                const sprite = scene.add.sprite(0, layerY, `parallax${i}`)
+                    .setOrigin(0, 0)
+                    .setDepth(i)
+                    .setScrollFactor(0);
+
+                parallaxLayers.push({ sprite, speed: config.speed });
+            });
+
+            graphics.destroy();
+        }
+
+        function updateParallax() {
+            parallaxLayers.forEach(layer => {
+                layer.sprite.x = -camera.scrollX * layer.speed;
+            });
+        }
+
+        // ========================================
+        // HELPERS - Input processing
+        // ========================================
+        function processInputs() {
+            controls.throttle = 0;
+            controls.brake = false;
+            controls.lean = 0;
+
+            // Keyboard
+            if (cursors.up.isDown || keys.w.isDown) {
+                controls.throttle = 1;
+            }
+            if (cursors.down.isDown || keys.s.isDown) {
+                controls.throttle = -1;
+            }
+            if (keys.space.isDown) {
+                controls.brake = true;
+            }
+            if (cursors.left.isDown || keys.a.isDown) {
+                controls.lean = -1;
+            }
+            if (cursors.right.isDown || keys.d.isDown) {
+                controls.lean = 1;
+            }
+
+            // Reset
+            if (Phaser.Input.Keyboard.JustDown(keys.r)) {
+                resetBike();
+            }
+
+            // Touch controls (processed in touch handlers)
+        }
+
+        function setupTouchControls(scene) {
+            // Full-screen touch zone
+            const touchZone = scene.add.rectangle(0, 0, GAME_WIDTH, GAME_HEIGHT, 0x000000, 0)
+                .setOrigin(0, 0)
+                .setInteractive()
+                .setScrollFactor(0)
+                .setDepth(50);
+
+            touchZone.on('pointerdown', (pointer) => {
+                touchControls.active = true;
+                touchControls.startX = pointer.x;
+                touchControls.currentX = pointer.x;
+
+                // Right half = throttle, left half = brake
+                if (pointer.x > GAME_WIDTH / 2) {
+                    controls.throttle = 1;
+                } else {
+                    controls.brake = true;
+                }
+            });
+
+            touchZone.on('pointermove', (pointer) => {
+                if (!touchControls.active) return;
+
+                touchControls.currentX = pointer.x;
+                const deltaX = touchControls.currentX - touchControls.startX;
+
+                // Swipe to lean
+                if (Math.abs(deltaX) > 20) {
+                    controls.lean = Phaser.Math.Clamp(deltaX / 100, -1, 1);
+                }
+
+                // Update throttle/brake based on current position
+                if (pointer.x > GAME_WIDTH / 2) {
+                    controls.throttle = 1;
+                    controls.brake = false;
+                } else {
+                    controls.throttle = 0;
+                    controls.brake = true;
+                }
+            });
+
+            touchZone.on('pointerup', () => {
+                touchControls.active = false;
+                controls.throttle = 0;
+                controls.brake = false;
+                controls.lean = 0;
+            });
+        }
+
+        // ========================================
+        // HELPERS - Bike physics
+        // ========================================
+        function applyBikePhysics() {
+            // Rear-wheel drive (throttle)
+            if (controls.throttle !== 0) {
+                const currentSpeed = bike.rearWheel.body.angularVelocity;
+                const targetSpeed = controls.throttle * TOP_SPEED;
+
+                // Allow reverse if moving backward
+                const speedDiff = targetSpeed - currentSpeed;
+                bike.rearWheel.setAngularVelocity(currentSpeed + speedDiff * THROTTLE_POWER);
+            }
+
+            // Brake (damp both wheels)
+            if (controls.brake) {
+                bike.frontWheel.setAngularVelocity(bike.frontWheel.body.angularVelocity * BRAKE_DAMP);
+                bike.rearWheel.setAngularVelocity(bike.rearWheel.body.angularVelocity * BRAKE_DAMP);
+            }
+
+            // Lean (apply torque to chassis)
+            if (controls.lean !== 0) {
+                bike.chassis.applyForce({
+                    x: 0,
+                    y: controls.lean * LEAN_TORQUE
+                });
+                bike.chassis.setAngularVelocity(
+                    bike.chassis.body.angularVelocity + controls.lean * 0.02
+                );
+            }
+        }
+
+        function resetBike() {
+            // Reset positions
+            game.scene.scenes[0].matter.body.setPosition(bike.chassis.body, {
+                x: bike.spawnX,
+                y: bike.spawnY
+            });
+            game.scene.scenes[0].matter.body.setPosition(bike.frontWheel.body, {
+                x: bike.spawnX - AXLE_OFFSET,
+                y: bike.spawnY + SUSPENSION_LENGTH
+            });
+            game.scene.scenes[0].matter.body.setPosition(bike.rearWheel.body, {
+                x: bike.spawnX + AXLE_OFFSET,
+                y: bike.spawnY + SUSPENSION_LENGTH
+            });
+
+            // Reset velocities
+            game.scene.scenes[0].matter.body.setVelocity(bike.chassis.body, { x: 0, y: 0 });
+            game.scene.scenes[0].matter.body.setAngularVelocity(bike.chassis.body, 0);
+            game.scene.scenes[0].matter.body.setAngle(bike.chassis.body, 0);
+
+            game.scene.scenes[0].matter.body.setVelocity(bike.frontWheel.body, { x: 0, y: 0 });
+            game.scene.scenes[0].matter.body.setAngularVelocity(bike.frontWheel.body, 0);
+
+            game.scene.scenes[0].matter.body.setVelocity(bike.rearWheel.body, { x: 0, y: 0 });
+            game.scene.scenes[0].matter.body.setAngularVelocity(bike.rearWheel.body, 0);
+        }
+    </script>
+</body>
+</html>
